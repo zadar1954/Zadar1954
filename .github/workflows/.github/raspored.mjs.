@@ -1,0 +1,56 @@
+// Writes raspored.json: the upcoming matches of Zadar 1954 for each generation.
+// Run by .github/workflows/raspored.yml. Keep GENS in step with index.html each season.
+import { readFileSync, writeFileSync } from "node:fs";
+
+const CLUB = "Zadar 1954";
+const DATA_BASE = "https://www.sportinfocentar2.com/coman/";
+const GENS = [
+  { key: "seniori", label: "Seniori", comp: 2003, liga: 4061 },
+  { key: "u17", label: "U17", comp: 2035, liga: 4122 },
+  { key: "u15", label: "U15", comp: 2034, liga: 4117 },
+  { key: "u13", label: "U13", comp: 2033, liga: 4112 },
+  { key: "u11", label: "U11", comp: 2031, liga: 4107 },
+];
+
+// Same parsing as the site's toJson().
+function toJson(t) {
+  t = t.trim().replace(/^var\s+\w+\s*=\s*/, "").replace(/;\s*$/, "");
+  t = t.replace(/([{,]\s*)([A-Za-z_]\w*)\s*:/g, '$1"$2":').replace(/(":\s*-?)0+(\d)/g, "$1$2").replace(/,(\s*[}\]])/g, "$1");
+  return JSON.parse(t);
+}
+const hhmm = p => { if (!p) return ""; const [h, m] = p.split(":").map(Number); return h || m ? `${String(h).padStart(2, "0")}:${String(m || 0).padStart(2, "0")}` : ""; };
+const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Zagreb" }).format(new Date()); // YYYY-MM-DD
+
+async function gen(g) {
+  const r = await fetch(`${DATA_BASE}natjecanje${g.comp}.js?t=${Date.now()}`);
+  if (!r.ok) throw new Error(`${g.key}: http ${r.status}`);
+  const o = toJson(await r.text());
+  const lg = o.lige.find(l => l.broj === g.liga) || o.lige.find(l => (l.tablica || []).some(x => x.n === CLUB));
+  if (!lg) throw new Error(`${g.key}: no league`);
+  const hosts = Object.fromEntries((lg.turniri || []).map(t => [t.b, t.okn]));
+  const matches = (lg.utakmice || [])
+    .filter(u => u.e1 === CLUB || u.e2 === CLUB)
+    .map(u => ({
+      id: u.broj, d: u.d, t: hhmm(u.p), h: u.e1, a: u.e2,
+      hs: u.r1 ?? null, as: u.r2 ?? null, live: u.ts === 1,
+      place: hosts[u.tr] ? "domaćin: " + hosts[u.tr] : [u.mnaziv, u.mmjesto].filter(Boolean).join(", "),
+      played: u.r1 != null && u.r2 != null, ts: u.ts || 0,
+    }))
+    .filter(m => m.live || (!m.played && m.ts === 0 && m.d >= today))
+    .sort((x, y) => (x.d + x.t).localeCompare(y.d + y.t))
+    .slice(0, 15)
+    .map(({ played, ts, ...m }) => m);
+  return { key: g.key, label: g.label, league: lg.naziv, matches };
+}
+
+const gens = [];
+for (const g of GENS) {
+  try { gens.push(await gen(g)); }
+  catch (e) { console.error(e.message); gens.push({ key: g.key, label: g.label, league: "", matches: [] }); }
+}
+if (gens.every(g => !g.league)) throw new Error("no data for any generation");
+// Write only when the schedule changed, so the site is not rebuilt every 30 minutes for nothing.
+let old = null;
+try { old = JSON.parse(readFileSync("raspored.json", "utf8")).gens; } catch {}
+if (JSON.stringify(old) !== JSON.stringify(gens)) writeFileSync("raspored.json", JSON.stringify({ at: new Date().toISOString(), gens }));
+console.log("raspored.json:", gens.map(g => `${g.key} ${g.matches.length}`).join(", "));
